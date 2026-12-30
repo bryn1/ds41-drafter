@@ -1,0 +1,707 @@
+diff --git a/zig/src/families/deepseek_v41/aot_needs.zig b/zig/src/families/deepseek_v41/aot_needs.zig
+index 3c9489bf..a513fd51 100644
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -408,8 +408,8 @@ pub fn enumerate(gpa: std.mem.Allocator, n: *Needs, cfg: *const Config, w: *cons
+         // ingests: a window's rows, and a prompt's prefilled tail in one call (target.handTaps: up to the window)
+         var rows: i64 = 1;
+         while (rows <= @max(max_rows, cfg.window)) : (rows += 1) {
+-            _ = try n.program(try dspark_emit.emitIngest(pb, cfg, w, sv.o, rows, 0));
+-            _ = try n.program(try dspark_emit.emitIngest(pb, cfg, w, sv.o, rows, 1));
++            _ = try n.program(try dspark_emit.emitIngest(pb, cfg, w, sv.o, rows, 0, -1));
++            _ = try n.program(try dspark_emit.emitIngest(pb, cfg, w, sv.o, rows, 1, -1));
+         }
+         if (sv.slot_drafts) {
+             var k: i64 = 1;
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 0a497206..5908114c 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -95,6 +95,12 @@ pub const Options = struct {
+     /// TF_DSV41_DS_EXPERT_TOPP / _MODE (proposal-only, 100% unbiased): selective DSpark MoE top-p pruning (default off)
+     ds_expert_topp: ?f64 = null,
+     ds_expert_topp_mode: u8 = 1,
++    /// TF_DSV41_DRAFT_DUMP (default off): when true, the DSpark main-proj tap input
++    /// ("w.taps" bf16 [n, 3 x hidden]) is copied host-side by the "draft_dump" glue
++    /// op and sharded to disk by draft_dump.zig for drafter training. Zero cost when off.
++    draft_dump: bool = false,
++    /// TF_DSV41_DRAFT_DUMP_DIR: shard root; null (unset) disables dumping even if draft_dump is true.
++    draft_dump_dir: ?[]const u8 = null,
+     /// after each block, its streams with the last post applied out of place, to glue step "trace" (never served)
+     trace: bool = false,
+     /// DSpark's taps: boundaries entering target layers write the streams' mean into "w.taps" bf16 [n, 3 x hidden]
+@@ -193,6 +199,8 @@ pub const Emitter = struct {
+     /// rows this window and the position of its first
+     n: i64,
+     start: i64,
++    /// draft_dump glue arg 5: absolute "w.taps" row of this ingest (emitIngestProj/At); -1 when unknown
++    dump_a: i64 = -1,
+     out: std.ArrayList(calls.Call) = .empty,
+     /// which of the two stream buffers holds the streams, and which coefficient set the last boundary wrote
+     cur: u1 = 0,
+diff --git a/zig/src/families/deepseek_v41/ced_test.zig b/zig/src/families/deepseek_v41/ced_test.zig
+index 03e42731..f4f70e50 100644
+--- a/zig/src/families/deepseek_v41/ced_test.zig
++++ b/zig/src/families/deepseek_v41/ced_test.zig
+@@ -214,7 +214,7 @@ test "CED: the decoder pass writes the tail's DSpark taps (layers 37-39, rows 0
+         // the ingest's main_proj (not in the backbone fixture): a width of the DSpark blocks' own, as slot_drafts_test
+         if (w.dense.get("dspark.main_proj") == null) try w.dense.put(a, "dspark.main_proj", try w.k2("L40.attn.wkv"));
+         try testing.expectEqual(ced.Handoff{ .start = 1000, .row0 = 0, .n = @intCast(m) }, h);
+-        const ing = try dspark_emit.emitIngest(a, &cfg, &w, o, h.n, h.row0);
++        const ing = try dspark_emit.emitIngest(a, &cfg, &w, o, h.n, h.row0, -1);
+         var reads: usize = 0;
+         for (ing) |c| for (c.args) |x| if (x.arg == .t and std.mem.eql(u8, roleOf(x.arg), "w.taps")) {
+             try testing.expectEqual(m, x.arg.t.shape[0]);
+diff --git a/zig/src/families/deepseek_v41/draft_dump.zig b/zig/src/families/deepseek_v41/draft_dump.zig
+new file mode 100644
+index 00000000..303b19f2
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/draft_dump.zig
+@@ -0,0 +1,250 @@
++//!
++//! Gate: TF_DSV41_DRAFT_DUMP=1 and TF_DSV41_DRAFT_DUMP_DIR set (both read once
++//! in serve_knobs_apply.zig into block.Options). When the gate is off the
++//! "draft_dump" glue op is never emitted, so there is no runtime cost.
++//!
++//! Layout per shard <dir>/shard-NNNNNN/:
++//!   hidden.bin   bf16, little-endian passthrough, [n_rows, taps * hidden] row-major
++//!   targets.u32  u32 little-endian, one target token per row (0xFFFFFFFF = unknown)
++//!   index.jsonl  one JSON object per row: shard, row, n, taps, hidden, dtype,
++//!                target_token, position, request_id, step_kind
++//! A shard rotates at 512 MiB of hidden.bin (configurable via max_shard_bytes).
++//!
++//! Device->host readback (VERIFIED against the patched upstream tree at
++//! 83b5b7f + patches-upstream 0001..0134): glueFn runs on the host, so
++//! deviceWrite syncs the runner's stream and copies the tensor with
++//! cuda.DeviceBuffer.download - the same pattern as dspark_gpu_device.zig's
++//! hostStep (stream.synchronize, then DeviceBuffer.download with
++//! .{ .d = r.d, .ptr = try r.tensorAddr(t), .len = ... }). See dump-hook.md.
++
++const std = @import("std");
++const cuda = @import("cuda");
++const run = @import("run.zig");
++const calls = @import("block_calls.zig");
++
++pub const unknown_target: u32 = 0xFFFFFFFF;
++pub const default_max_shard_bytes: u64 = 512 * 1024 * 1024;
++
++pub const RowMeta = struct {
++    position: i64 = -1,
++    request_id: ?[]const u8 = null,
++    step_kind: []const u8 = "unknown",
++};
++
++pub const Writer = struct {
++    alloc: std.mem.Allocator,
++    io: std.Io,
++    root: []const u8,
++    taps: usize,
++    hidden: usize,
++    max_shard_bytes: u64 = default_max_shard_bytes,
++    shard_index: u32 = 0,
++    rows_in_shard: u64 = 0,
++    bytes_in_shard: u64 = 0,
++    hidden_file: ?std.Io.File = null,
++    targets_file: ?std.Io.File = null,
++    index_file: ?std.Io.File = null,
++    hidden_off: u64 = 0,
++    targets_off: u64 = 0,
++    index_off: u64 = 0,
++
++    pub fn init(alloc: std.mem.Allocator, io: std.Io, root: []const u8, taps: usize, hidden: usize) Writer {
++        return .{ .alloc = alloc, .io = io, .root = root, .taps = taps, .hidden = hidden };
++    }
++
++    fn ensureShard(w: *Writer) !void {
++        if (w.hidden_file != null and w.bytes_in_shard < w.max_shard_bytes) return;
++        if (w.hidden_file) |f| f.close(w.io);
++        if (w.targets_file) |f| f.close(w.io);
++        if (w.index_file) |f| f.close(w.io);
++        var name_buf: [32]u8 = undefined;
++        const name = try std.fmt.bufPrint(&name_buf, "shard-{d:06}", .{w.shard_index});
++        var dirpath: [512]u8 = undefined;
++        const dp = try std.fmt.bufPrint(&dirpath, "{s}/{s}", .{ w.root, name });
++        // UNVERIFIED (stdlib only): Dir.createDirPath is not used anywhere in
++        // the patched tree; if this Zig build differs, use makeDirAbsolute.
++        try std.Io.Dir.cwd().createDirPath(w.io, dp);
++        const cwd = std.Io.Dir.cwd();
++        var hp: [576]u8 = undefined;
++        w.hidden_file = try cwd.createFile(w.io, try std.fmt.bufPrint(&hp, "{s}/hidden.bin", .{dp}), .{ .truncate = true });
++        w.targets_file = try cwd.createFile(w.io, try std.fmt.bufPrint(&hp, "{s}/targets.u32", .{dp}), .{ .truncate = true });
++        w.index_file = try cwd.createFile(w.io, try std.fmt.bufPrint(&hp, "{s}/index.jsonl", .{dp}), .{ .truncate = true });
++        w.shard_index += 1;
++        w.rows_in_shard = 0;
++        w.bytes_in_shard = 0;
++        w.hidden_off = 0;
++        w.targets_off = 0;
++        w.index_off = 0;
++    }
++
++    /// Append one row: `bytes` is exactly taps*hidden bf16 values (2 bytes each).
++    pub fn appendRow(w: *Writer, bytes: []const u8, target: u32, meta: RowMeta) !void {
++        try w.ensureShard();
++        const expect = w.taps * w.hidden * 2;
++        if (bytes.len != expect) return error.BadRowLength;
++        try w.hidden_file.?.writePositionalAll(w.io, bytes, w.hidden_off);
++        w.hidden_off += bytes.len;
++        var tbuf: [4]u8 = undefined;
++        std.mem.writeInt(u32, &tbuf, target, .little);
++        try w.targets_file.?.writePositionalAll(w.io, &tbuf, w.targets_off);
++        w.targets_off += 4;
++        var line: std.ArrayList(u8) = .empty;
++        defer line.deinit(w.alloc);
++        try line.print(w.alloc, "{{\"shard\":{d},\"row\":{d},\"n\":1,\"taps\":{d},\"hidden\":{d},\"dtype\":\"bf16\",\"target_token\":{d},\"position\":{d},\"request_id\":{s},\"step_kind\":\"{s}\"}}\n", .{
++            w.shard_index - 1,
++            w.rows_in_shard,
++            w.taps,
++            w.hidden,
++            target,
++            meta.position,
++            if (meta.request_id) |id| try std.fmt.allocPrint(w.alloc, "\"{s}\"", .{id}) else "null",
++            meta.step_kind,
++        });
++        try w.index_file.?.writePositionalAll(w.io, line.items, w.index_off);
++        w.index_off += line.items.len;
++        w.rows_in_shard += 1;
++        w.bytes_in_shard += bytes.len;
++    }
++
++    pub fn deinit(w: *Writer) void {
++        if (w.hidden_file) |f| f.close(w.io);
++        if (w.targets_file) |f| f.close(w.io);
++        if (w.index_file) |f| f.close(w.io);
++    }
++};
++
++	// Single-threaded host IO for the dump files (pattern: pull_http.zig's
++	// `var threaded: Io.Threaded = .init_single_threaded;`).
++	var threaded: std.Io.Threaded = .init_single_threaded;
++var epoch: u64 = 0;
++
++/// Last forward's input ids (device->host snapshot, taken by the glueFn
++/// wrappers before deviceWrite). Row at sequence position `pos` is
++/// fwd_ids[pos - fwd_base]; fwd_base = slot.pos - ids.len after the
++/// forward that produced the taps being ingested.
++var fwd_ids: []i64 = &.{};
++var fwd_base: i64 = 0;
++
++// SlotPass batch path (TF_DSV41_DRAFT_BATCH_PROJ): Forward.ids/dev_ids are
++// unpopulated, but batch.Batch.pend[slot].ids holds the true generated ids
++// (batch.zig runRows). slots_ingest snapshots pend into this table, keyed by
++// absolute "w.taps" row , before each windowOn; deviceWrite stamps
++// target_token from it (glue arg 5 = dump_a, first taps row of the ingest).
++pub const PendEntry = struct { a: u32, ids: []const u32 };
++var pend_a: []u32 = &.{};
++var pend_off: []u32 = &.{};
++var pend_ids: []u32 = &.{};
++
++pub fn setPendTargets(entries: []const PendEntry) !void {
++    var total: usize = 0;
++    for (entries) |e| total += e.ids.len;
++    const na = try std.heap.page_allocator.alloc(u32, entries.len);
++    const off = try std.heap.page_allocator.alloc(u32, entries.len);
++    const ids = try std.heap.page_allocator.alloc(u32, total);
++    var pos: usize = 0;
++    for (entries, 0..) |e, i| {
++        na[i] = e.a;
++        off[i] = @intCast(pos);
++        @memcpy(ids[pos .. pos + e.ids.len], e.ids);
++        pos += e.ids.len;
++    }
++    std.heap.page_allocator.free(pend_a);
++    std.heap.page_allocator.free(pend_off);
++    std.heap.page_allocator.free(pend_ids);
++    pend_a = na;
++    pend_off = off;
++    pend_ids = ids;
++}
++
++fn pendTarget(a: u32) ?u32 {
++    for (pend_a, pend_off, 0..) |base, off, i| {
++        const n = if (i + 1 < pend_off.len) pend_off[i + 1] - off else @as(u32, @intCast(pend_ids.len)) - off;
++        if (a >= base and a < base + n) return pend_ids[off + (a - base)];
++    }
++    return null;
++}
++
++pub fn snapshotIds(f: anytype, r: *run.Runner) !void {
++    if (f.dev_ids == null or f.ids.len == 0) return;
++    try r.stream.synchronize();
++    const bytes = try r.gpa.alloc(u8, 8 * f.ids.len);
++    defer r.gpa.free(bytes);
++    try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = f.dev_ids.?.ptr, .len = 8 * f.ids.len }, 0, bytes);
++    const ids = try r.gpa.alloc(i64, f.ids.len);
++    for (ids, 0..) |*v, i| v.* = std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little);
++    if (fwd_ids.len != 0) r.gpa.free(fwd_ids);
++    fwd_ids = ids;
++    fwd_base = @as(i64, @intCast(f.slot.pos)) - @as(i64, @intCast(f.ids.len));
++}
++var state: ?struct { alloc: std.mem.Allocator, io: std.Io, dir: []const u8, taps: usize, hidden: usize, writer: Writer } = null;
++
++/// Device-side entry for the "draft_dump" glue op (args: x tensor, token
++/// tensor, taps as i64). VERIFIED readback: sync the runner stream, then
++/// cuda.DeviceBuffer.download - see the file header and dump-hook.md.
++pub fn deviceWrite(r: *run.Runner, c: *const calls.Call) !void {
++    const x_t = switch (c.args[0].arg) {
++        .t => |t| t,
++        else => return error.BadDraftDumpArg,
++    };
++    const taps: usize = @intCast(switch (c.args[2].arg) {
++        .i => |v| v,
++        else => return error.BadDraftDumpArg,
++    });
++    if (x_t.shape.len != 2 or taps == 0 or @rem(x_t.shape[1], @as(i64, @intCast(taps))) != 0) return error.BadDraftDumpShape;
++    const n: usize = @intCast(x_t.shape[0]);
++    const row_bytes: usize = @as(usize, @intCast(x_t.shape[1])) * 2;
++    const hidden: usize = row_bytes / 2 / taps;
++    // Re-read the dir here (cheap, glue-only): the emit gate already proved it
++    // was set at startup; this keeps deviceWrite self-contained across both
++    // glueFn hosts (dspark_gpu_device.zig / dspark_slots_device.zig).
++    const dir = @import("sys").environment.rawText("TF_DSV41_DRAFT_DUMP_DIR") orelse return error.DraftDumpDirUnset;
++    if (state == null or !std.mem.eql(u8, state.?.dir, dir) or state.?.taps != taps or state.?.hidden != hidden) {
++        if (state) |*s| s.writer.deinit();
++        const alloc = r.gpa;
++        const io: std.Io = std.Io.Threaded.global_single_threaded.io();
++        state = .{ .alloc = alloc, .io = io, .dir = try alloc.dupe(u8, dir), .taps = taps, .hidden = hidden, .writer = Writer.init(alloc, io, dir, taps, hidden) };
++    }
++    const bytes = try r.gpa.alloc(u8, n * row_bytes);
++    defer r.gpa.free(bytes);
++    var targets: []i32 = &.{};
++    if (c.args.len > 1) {
++        if (c.args[1].arg == .t) {
++            const tb = try r.gpa.alloc(u8, n * 4);
++            defer r.gpa.free(tb);
++            try r.stream.synchronize();
++            try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = try r.tensorAddr(c.args[1].arg.t), .len = n * 4 }, 0, tb);
++            targets = try r.gpa.alloc(i32, n);
++            for (targets, 0..) |*v, i| v.* = std.mem.readInt(i32, tb[i * 4 ..][0..4], .little);
++        }
++    }
++    // VERIFIED: hostStep pattern - sync, then DeviceBuffer.download.
++    try r.stream.synchronize();
++    try cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = try r.tensorAddr(x_t), .len = bytes.len }, 0, bytes);
++    // Glue args 3/4 (dspark_emit.mainProj, emit-time): first sequence
++    // position of this ingest's rows and the slot. Rows are a contiguous
++    // prefix, so position = start + i exactly. step_kind: an ingest from
++    // position 0 is the prompt/prefill window; every later ingest feeds
++    // drafting of generated tokens (decode). request_id: no request id
++    // reaches the engine layer (Slot/Forward carry no id), so stamp a
++    // per-sequence epoch bumped on each start==0 ingest: req-<epoch>-s<slot>.
++    const start: i64 = if (c.args.len > 3) switch (c.args[3].arg) { .i => |v| v, else => -1 } else -1;
++    const slot: i64 = if (c.args.len > 4) switch (c.args[4].arg) { .i => |v| v, else => 0 } else 0;
++    const dump_a: i64 = if (c.args.len > 5) switch (c.args[5].arg) { .i => |v| v, else => -1 } else -1;
++    if (start == 0) epoch += 1;
++    const kind: []const u8 = if (start == 0) "prefill" else if (start > 0) "decode" else "unknown";
++    var req_buf: [48]u8 = undefined;
++    const req_id = if (start >= 0) try std.fmt.bufPrint(&req_buf, "req-{d}-s{d}", .{ epoch, slot }) else null;
++    for (0..n) |i| {
++        const fidx: i64 = if (start >= 0) start - fwd_base + @as(i64, @intCast(i)) else -1;
++        const pend_t: ?u32 = if (dump_a >= 0) pendTarget(@intCast(dump_a + @as(i64, @intCast(i)))) else null;
++        const target: u32 = if (pend_t) |tid| tid
++        else if (fwd_ids.len != 0 and fidx >= 0 and @as(usize, @intCast(fidx)) < fwd_ids.len and fwd_ids[@as(usize, @intCast(fidx))] >= 0)
++            @intCast(fwd_ids[@as(usize, @intCast(fidx))])
++        else if (fwd_ids.len != 0 and targets.len > i and targets[i] > 0) @intCast(targets[i]) else unknown_target;
++        try state.?.writer.appendRow(bytes[i * row_bytes ..][0..row_bytes], target, .{
++            .position = if (start >= 0) start + @as(i64, @intCast(i)) else -1,
++            .request_id = req_id,
++            .step_kind = kind,
++        });
++    }
++}
+diff --git a/zig/src/families/deepseek_v41/dspark_emit.zig b/zig/src/families/deepseek_v41/dspark_emit.zig
+index 4527ebdb..aaf83fa0 100644
+--- a/zig/src/families/deepseek_v41/dspark_emit.zig
++++ b/zig/src/families/deepseek_v41/dspark_emit.zig
+@@ -95,6 +95,23 @@ const Ds = struct {
+         const K: i64 = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) * D;
+         if (e.o.format == .release_fp8) return @import("release_dense.zig").upstream(e, w, x, K, D, y);
+         const k2: i64 = try e.w.k2(w);
++        // Drafter-training dump (TF_DSV41_DRAFT_DUMP, off by default): record the
++        // tap input x ([n, K] bf16, K = len(dspark_targets) * D, VERIFIED:
++        // ingestProj builds `taps` via e.view(..., .bf16, &.{e.n, T}, ...))
++        // before main_proj consumes it, with the token tensor and the tap
++        // count. Emitted only when gated, so the off path adds no op.
++        // UNVERIFIED: what d.st.tokens() yields at this site (targets vs
++        // token window) - see dump-hook.md.
++        if (e.o.draft_dump and e.o.draft_dump_dir != null) {
++            try e.glue("draft_dump", &.{
++                x,
++                try d.i32s(d.st.tokens(), &.{ e.n }, &.{ 1 }),
++                .{ .i = @as(i64, @intCast(d.cfg().dspark_targets.items().len)) },
++                .{ .i = e.start },
++                .{ .i = d.sl.slot },
++                .{ .i = e.dump_a },
++            });
++        }
+         const pl = dense.plan(@intCast(K), @intCast(D));
+         const per_warp = @divTrunc(@divExact(K, 16), @as(i64, @intCast(pl[0] * pl[1])));
+         if (e.o.r1 and k2 >= 4 and k2 <= 12 and @rem(k2, 2) == 0 and @rem(per_warp, 2) == 0) {
+@@ -448,29 +465,29 @@ const Ds = struct {
+ };
+ 
+ /// An ingest of `n` rows from row `skip` of "w.taps" (arena-owned by `a`).
+-pub fn emitIngest(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64) ![]calls.Call {
+-    return emitIngestAt(a, cfg, w, o, n, skip, .{});
++pub fn emitIngest(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, start: i64) ![]calls.Call {
++    return emitIngestAt(a, cfg, w, o, n, skip, .{}, start);
+ }
+ 
+ /// TF_DSV41_DRAFT_BATCH_PROJ: main_proj + main_norm of `n` taps rows in one call; rows stay independent, bit for bit.
+-pub fn emitIngestProj(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, taps_role: []const u8) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++pub fn emitIngestProj(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, taps_role: []const u8, start: i64) ![]calls.Call {
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .dump_a = skip };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = .{ .taps_role = taps_role } };
+     try d.ingestProj(skip);
+     return e.out.items;
+ }
+ 
+ /// The rest of a slot's ingest after emitIngestProj: `n` rows of "w.ds.mx" from `mx_row` into slot `sl.slot`'s rings.
+-pub fn emitIngestBlocks(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, mx_row: i64, sl: Slots) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0, .begin = .none };
++pub fn emitIngestBlocks(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, mx_row: i64, sl: Slots, start: i64) ![]calls.Call {
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .begin = .none };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = sl };
+     try d.ingestBlocks(mx_row);
+     return e.out.items;
+ }
+ 
+ /// An ingest of `n` rows from row `skip` of `sl.taps_role` into slot `sl.slot`'s rings.
+-pub fn emitIngestAt(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, sl: Slots) ![]calls.Call {
+-    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = 0 };
++pub fn emitIngestAt(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, n: i64, skip: i64, sl: Slots, start: i64) ![]calls.Call {
++    var e: E = .{ .a = a, .cfg = cfg, .w = w, .o = o, .n = n, .start = start, .dump_a = skip };
+     var d: Ds = .{ .e = &e, .st = .{ .n = n, .window = cfg.window }, .sl = sl };
+     try d.ingest(skip);
+     return e.out.items;
+@@ -592,7 +609,7 @@ fn slotsOf(name: []const u8) !i64 {
+ 
+ /// A phase's launches (glue left out).
+ pub fn phaseCalls(a: std.mem.Allocator, cfg: *const Config, w: *const block.Widths, o: block.Options, p: Phase) ![]const calls.Call {
+-    const all = if (p.name[0] == 'i') try emitIngest(a, cfg, w, o, p.n, p.skip) else if (p.name[0] == 'q') blk: {
++    const all = if (p.name[0] == 'i') try emitIngest(a, cfg, w, o, p.n, p.skip, -1) else if (p.name[0] == 'q') blk: {
+         const k = try slotsOf(p.name);
+         break :blk try emitPassSlots(a, cfg, w, o, cfg.dspark_block, k, k);
+     } else try emitPass(a, cfg, w, o, p.n);
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu.zig b/zig/src/families/deepseek_v41/dspark_gpu.zig
+index de78c54d..e88317d5 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu.zig
+@@ -65,7 +65,7 @@ pub const GpuPass = struct {
+ 
+     /// The buffer roles DSpark adds to the forward's plan (call before Runner.bind).
+     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, ingest_rows: u32) !void {
+-        try p.add(try emit.emitIngest(a, f.cfg, f.widths, f.opts, ingest_rows, 0));
++        try p.add(try emit.emitIngest(a, f.cfg, f.widths, f.opts, ingest_rows, 0, -1));
+         try p.add(try emit.emitPass(a, f.cfg, f.widths, f.opts, f.cfg.dspark_block));
+     }
+ 
+@@ -300,7 +300,7 @@ pub const GpuPass = struct {
+         try setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
+         var la = std.heap.ArenaAllocator.init(x.gpa);
+         defer la.deinit();
+-        const cs = try emit.emitIngest(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, row0);
++        const cs = try emit.emitIngest(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, row0, @intCast(start));
+         r.glue = .{ .ctx = x, .run = glueFn };
+         try r.window(cs);
+     }
+@@ -318,7 +318,7 @@ pub const GpuPass = struct {
+         try setPos(r.d, r.addressOf("w.ds.pos") orelse return error.Unbound, pos, r.stream);
+         var la = std.heap.ArenaAllocator.init(x.gpa);
+         defer la.deinit();
+-        const cs = try emit.emitIngest(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, row0);
++        const cs = try emit.emitIngest(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, row0, @intCast(start));
+         r.glue = .{ .ctx = x, .run = glueFn };
+         try r.window(cs);
+     }
+diff --git a/zig/src/families/deepseek_v41/dspark_gpu_device.zig b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+index 5b008734..fb5fd803 100644
+--- a/zig/src/families/deepseek_v41/dspark_gpu_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_gpu_device.zig
+@@ -177,6 +177,13 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         const recv = try r.tensorAddr(c.args[1].arg.t);
+         try comm.allGather(rows, recv, n * D, .bf16, s);
+         return k.embedSum(recv, Wd, n, D, try r.tensorAddr(c.args[0].arg.t));
++    }
++	// Drafter-training dump (TF_DSV41_DRAFT_DUMP, gated at emit time):
++	// synchronous device->host readback via draft_dump.deviceWrite.
++    if (std.mem.eql(u8, step, "draft_dump")) {
++        try @import("draft_dump.zig").snapshotIds(x.f, r);
++        try @import("draft_dump.zig").deviceWrite(r, c);
++        return;
+     }
+     if (std.mem.eql(u8, step, "exchange")) {
+         const part = c.args[0].arg.t;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots.zig b/zig/src/families/deepseek_v41/dspark_slots.zig
+index 6b83b7c3..c194c2cd 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots.zig
+@@ -151,15 +151,15 @@ pub const SlotPass = struct {
+         }
+         // the overlapped ingests' own scratch, at a row window's most rows a slot
+         const ovl = try overlapFromEnv();
+-        if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots })));
++        if (ovl) try p.add(try emit.sideRoles(a, try emit.emitIngestAt(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, .{ .ring_slots = nslots }, -1)));
+         // the batched projection at a row window's most rows; the check's one-slot projections on their own roles
+         const bp = try batchProjFromEnv();
+         if (bp != .off) {
+-            const pj = try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, proj_rows_max, 0, "w.taps");
++            const pj = try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, proj_rows_max, 0, "w.taps", -1);
+             try p.add(pj);
+             if (ovl) try p.add(try emit.sideRoles(a, pj));
+         }
+-        if (bp == .check) try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, "w.taps"), "w.chk."));
++        if (bp == .check) try p.add(try emit.renameRoles(a, try emit.emitIngestProj(a, f.cfg, f.widths, f.opts, rowtab.seg_max, 0, "w.taps", -1), "w.chk."));
+     }
+ 
+     /// On every rank after the one-slot pass and the row windows (`prev`: the forward's extension so far, slots').
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_device.zig b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+index 8ccca80c..805ae7ce 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_device.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_device.zig
+@@ -771,6 +771,13 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         const recv = try r.tensorAddr(c.args[1].arg.t);
+         try comm.allGather(rws, recv, n * D, .bf16, s);
+         return k.embedSum(recv, Wd, n, D, try r.tensorAddr(c.args[0].arg.t));
++    }
++	// Drafter-training dump (TF_DSV41_DRAFT_DUMP, gated at emit time):
++	// synchronous device->host readback via draft_dump.deviceWrite.
++    if (std.mem.eql(u8, step, "draft_dump")) {
++        try @import("draft_dump.zig").snapshotIds(x.f, r);
++        try @import("draft_dump.zig").deviceWrite(r, c);
++        return;
+     }
+     if (std.mem.eql(u8, step, "exchange")) {
+         const part = c.args[0].arg.t;
+diff --git a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+index 5fc67339..2810b6c2 100644
+--- a/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
++++ b/zig/src/families/deepseek_v41/dspark_slots_ingest.zig
+@@ -25,6 +25,7 @@ pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
+     var la = std.heap.ArenaAllocator.init(x.gpa);
+     defer la.deinit();
+     const a = la.allocator();
++    try snapshotPendTargets(x, slots);
+     const proj = if (x.bproj != .off and slots.len > 1) try x.projRound(a, slots, st, prefix) else null;
+     const pos_at = r.addressOf(if (side) "w.ovl.w.ds.pos" else "w.ds.pos") orelse return error.Unbound;
+     for (slots) |sl| {
+@@ -33,10 +34,11 @@ pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
+         try gpu.setPos(r.d, pos_at, pos, st);
+         const sl_: emit.Slots = .{ .ring_slots = x.nslots, .slot = sl, .taps_role = "w.taps" };
+         var cs = if (proj) |a0|
+-            try emit.emitIngestBlocks(a, x.f.cfg, x.f.widths, x.f.opts, pd.n, pd.a - a0, sl_)
++            try emit.emitIngestBlocks(a, x.f.cfg, x.f.widths, x.f.opts, pd.n, pd.a - a0, sl_, -1)
+         else
+-            try emit.emitIngestAt(a, x.f.cfg, x.f.widths, x.f.opts, pd.n, pd.a, sl_);
++            try emit.emitIngestAt(a, x.f.cfg, x.f.widths, x.f.opts, pd.n, pd.a, sl_, @intCast(pd.start));
+         if (prefix) |px| cs = try emit.renameRoles(a, cs, px);
++        r.glue = .{ .ctx = x, .run = glueFn };
+         try r.windowOn(st, cs);
+     }
+     if (side) {
+@@ -49,6 +51,19 @@ pub fn ingestRound(x: *SlotPass, slots: []const u32, side: bool) !void {
+ }
+ 
+ /// TF_DSV41_DRAFT_BATCH_PROJ: main_proj + main_norm over window rows [a0, a1) on `st`; null: per-slot ingests run.
++
++fn snapshotPendTargets(x: *SlotPass, slots: []const u32) !void {
++    const b = x.bat.?;
++    var entries: [64]@import("draft_dump.zig").PendEntry = undefined;
++    var n: usize = 0;
++    for (slots) |sl| {
++        const pd = b.pend[sl] orelse continue;
++        if (n >= entries.len) break;
++        entries[n] = .{ .a = pd.a, .ids = pd.ids[0..pd.n] };
++        n += 1;
++    }
++    if (n != 0) try @import("draft_dump.zig").setPendTargets(entries[0..n]);
++}
+ pub fn projRound(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cuda.Stream, prefix: ?[]const u8) !?u32 {
+     const r = x.f.runner;
+     const b = x.bat.?;
+@@ -61,8 +76,10 @@ pub fn projRound(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cud
+     }
+     const n = a1 - a0;
+     if (n > proj_rows_max) return null;
+-    var cs = try emit.emitIngestProj(a, x.f.cfg, x.f.widths, x.f.opts, n, a0, "w.taps");
++    try snapshotPendTargets(x, slots);
++    var cs = try emit.emitIngestProj(a, x.f.cfg, x.f.widths, x.f.opts, n, a0, "w.taps", @intCast(b.pend[slots[0]].?.start));
+     if (prefix) |px| cs = try emit.renameRoles(a, cs, px);
++    r.glue = .{ .ctx = x, .run = glueFn };
+     try r.windowOn(st, cs);
+     x.bstats.rounds += 1;
+     x.bstats.slots += slots.len;
+@@ -84,7 +101,9 @@ pub fn projCheck(x: *SlotPass, a: std.mem.Allocator, slots: []const u32, st: cud
+     var ok = true;
+     for (slots) |sl| {
+         const pd = b.pend[sl].?;
+-        const one = try emit.renameRoles(a, try emit.emitIngestProj(a, x.f.cfg, x.f.widths, x.f.opts, pd.n, pd.a, "w.taps"), "w.chk.");
++        try snapshotPendTargets(x, &.{sl});
++        const one = try emit.renameRoles(a, try emit.emitIngestProj(a, x.f.cfg, x.f.widths, x.f.opts, pd.n, pd.a, "w.taps", @intCast(pd.start)), "w.chk.");
++        r.glue = .{ .ctx = x, .run = glueFn };
+         try r.windowOn(st, one);
+         try st.synchronize();
+         const bytes = 2 * @as(usize, pd.n) * D;
+@@ -114,7 +133,8 @@ pub fn ingestAsync(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32)
+     var la = std.heap.ArenaAllocator.init(x.gpa);
+     defer la.deinit();
+     const sl: emit.Slots = .{ .ring_slots = x.nslots, .slot = slot, .taps_role = if (at.src == 1) batch.taps_stash_role else "w.taps" };
+-    const cs = try emit.emitIngestAt(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, at.skip, sl);
++    if (x.bat) |b| if (b.pend[slot] != null) try snapshotPendTargets(x, &.{slot});
++    const cs = try emit.emitIngestAt(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, at.skip, sl, @intCast(start));
+     r.glue = .{ .ctx = x, .run = glueFn };
+     try r.window(cs);
+ }
+@@ -148,7 +168,8 @@ pub fn doIngest(x: *SlotPass, slot: u32, start: u64, at: rows.TapsAt, n: u32) !v
+     var la = std.heap.ArenaAllocator.init(x.gpa);
+     defer la.deinit();
+     const sl: emit.Slots = .{ .ring_slots = x.nslots, .slot = slot, .taps_role = if (at.src == 1) batch.taps_stash_role else "w.taps" };
+-    const cs = try emit.emitIngestAt(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, at.skip, sl);
++    if (x.bat) |b| if (b.pend[slot] != null) try snapshotPendTargets(x, &.{slot});
++    const cs = try emit.emitIngestAt(la.allocator(), x.f.cfg, x.f.widths, x.f.opts, n, at.skip, sl, @intCast(start));
+     r.glue = .{ .ctx = x, .run = glueFn };
+     try r.window(cs);
+ }
+diff --git a/zig/src/families/deepseek_v41/emit_pins_test.zig b/zig/src/families/deepseek_v41/emit_pins_test.zig
+index b4895cc6..5f0228d2 100644
+--- a/zig/src/families/deepseek_v41/emit_pins_test.zig
++++ b/zig/src/families/deepseek_v41/emit_pins_test.zig
+@@ -48,7 +48,7 @@ test "worlds one, two and four: DSpark calls keep their main fingerprint" {
+         var w = try widths(a);
+         try w.dense.put(a, "dspark.main_proj", try w.k2("L40.attn.wkv"));
+         const o: block.Options = .{ .world = world, .rank = @intCast(rank) };
+-        try add(&h, a, try ds.emitIngest(a, &cfg, &w, o, rows, 0));
++        try add(&h, a, try ds.emitIngest(a, &cfg, &w, o, rows, 0), -1);
+         try add(&h, a, try ds.emitPass(a, &cfg, &w, o, cfg.dspark_block));
+     };
+     try expectDigest("d82f43080a0b8260f2e20fefee04e25d90e36c7cc8f7b0e3141faac4c08f4da5", &h);
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7a83097e..39b02115 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -362,7 +362,9 @@ pub const Runner = struct {
+         r.stream = stream;
+         defer r.stream = main;
+         for (cs) |*c| {
+-            if (c.side or c.fork or c.join or c.defer_side or c.defer_join or c.glue or std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) return error.NotASideProgram;
++            if (c.side or c.fork or c.join or c.defer_side or c.defer_join or std.mem.startsWith(u8, c.name, "tf_dsv41_l2p")) return error.NotASideProgram;
++            // Exception: glue.draft_dump (TF_DSV41_DRAFT_DUMP) is a pure synchronous host readback (draft_dump.deviceWrite); all other glue steps stay rejected. Callers must set r.glue (dspark_slots_ingest.zig).
++            if (c.glue and !std.mem.eql(u8, c.name, "glue.draft_dump")) return error.NotASideProgram;
+             try r.issueOn(stream, c, r.scratch);
+         }
+     }
+diff --git a/zig/src/families/deepseek_v41/serve_knobs_apply.zig b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+index ba49c226..587ae9c0 100644
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -70,6 +70,10 @@ pub fn apply(f: *Forward, a: std.mem.Allocator, io: std.Io, rank: u32) !void {
+     }
+     f.opts.l2pf_site_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_L2PF_SITE_MASK", 7));
+     f.opts.ds_l2pf_mask = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_L2PF_MASK", 8));
++    // Drafter-training dump: off by default; both must be set to enable.
++    f.opts.draft_dump = try @import("sys").environment.read(bool, "TF_DSV41_DRAFT_DUMP", false);
++	// Zig 0.17 has no std.process.getEnvVar; the tree's env accessor (serve_knobs.zig env, a Get) returns ?[]const u8.
++	f.opts.draft_dump_dir = env("TF_DSV41_DRAFT_DUMP_DIR");
+     f.opts.ds_expert_topp = try @import("sys").environment.read(?f64, "TF_DSV41_DS_EXPERT_TOPP", null);
+     f.opts.ds_expert_topp_mode = @intCast(try @import("sys").environment.read(u32, "TF_DSV41_DS_EXPERT_TOPP_MODE", 1));
+     f.opts.l2pf_o_no_ix = try @import("sys").environment.read(bool, "TF_DSV41_L2PF_O_NO_IX", false);
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_chain_test.zig b/zig/src/families/deepseek_v41/slot_drafts_chain_test.zig
+index aea45077..c7f7c302 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_chain_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_chain_test.zig
+@@ -58,7 +58,7 @@ test "overlapped ingest: the serial ingest's launches, its scratch roles its own
+     defer fx.arena.deinit();
+     const a = fx.arena.allocator();
+     for ([_]i64{ 1, 5, 16 }) |n| for ([_]i64{ 0, 3 }) |skip| {
+-        const serial = try emit.emitIngestAt(a, &fx.cfg, &fx.w, fx.o, n, skip, .{ .ring_slots = 4, .slot = 2 });
++        const serial = try emit.emitIngestAt(a, &fx.cfg, &fx.w, fx.o, n, skip, .{ .ring_slots = 4, .slot = 2 }, -1);
+         const side = try emit.sideRoles(a, serial);
+         try testing.expectEqual(serial.len, side.len);
+         var renamed: usize = 0;
+@@ -107,7 +107,7 @@ test "overlapped ingest: a served row window's taps mark, and nothing the window
+     const pages = @divExact(limit, block.Pool.page);
+     o.pool = .{ .comp_pages = pages + 1, .ik_pages = pages + 1, .pts = pages };
+     const s: graphs.Settings = .{};
+-    const ing = try emit.sideRoles(a, try emit.emitIngestAt(a, cfg, &fx.w, fx.o, 16, 5, .{ .ring_slots = 4, .slot = 3 }));
++    const ing = try emit.sideRoles(a, try emit.emitIngestAt(a, cfg, &fx.w, fx.o, 16, 5, .{ .ring_slots = 4, .slot = 3 }), -1);
+     const side = try rolesOf(a, ing);
+     for ([_]i64{ 5, 16, 20, 24 }) |n| {
+         const ctx = graphs.bucketOf(300_000, s.bucket, s.grow);
+@@ -252,13 +252,13 @@ test "batched main_proj: the projection then the blocks is the whole ingest; a s
+     const D: i64 = fx.cfg.hidden;
+     for ([_]i64{ 1, 5, 16 }) |n| for ([_]i64{ 0, 7 }) |skip| {
+         const sl: emit.Slots = .{ .ring_slots = 4, .slot = 1 };
+-        const whole = try emit.emitIngestAt(a, &fx.cfg, &fx.w, fx.o, n, skip, sl);
+-        const proj = try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, n, skip, "w.taps");
+-        const blocks0 = try emit.emitIngestBlocks(a, &fx.cfg, &fx.w, fx.o, n, 0, sl);
++        const whole = try emit.emitIngestAt(a, &fx.cfg, &fx.w, fx.o, n, skip, sl, -1);
++        const proj = try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, n, skip, "w.taps", -1);
++        const blocks0 = try emit.emitIngestBlocks(a, &fx.cfg, &fx.w, fx.o, n, 0, sl, -1);
+         try identical(whole, try std.mem.concat(a, calls.Call, &.{ proj, blocks0 }));
+         // at row r of a batched projection: the same calls, "w.ds.mx" read r rows further, nothing else moved
+         const r: i64 = 11;
+-        const at = try emit.emitIngestBlocks(a, &fx.cfg, &fx.w, fx.o, n, r, sl);
++        const at = try emit.emitIngestBlocks(a, &fx.cfg, &fx.w, fx.o, n, r, sl, -1);
+         try testing.expectEqual(blocks0.len, at.len);
+         var moved: usize = 0;
+         for (blocks0, at) |c, d| {
+@@ -276,9 +276,9 @@ test "batched main_proj: the projection's launches do not depend on its rows but
+     try fx.init();
+     defer fx.arena.deinit();
+     const a = fx.arena.allocator();
+-    const one = try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, 1, 0, "w.taps");
++    const one = try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, 1, 0, "w.taps", -1);
+     for ([_]i64{ 2, 5, 16, 17, 20, 33, 64 }) |n| {
+-        const many = try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, n, 3, "w.taps");
++        const many = try emit.emitIngestProj(a, &fx.cfg, &fx.w, fx.o, n, 3, "w.taps", -1);
+         try testing.expectEqual(one.len, many.len);
+         for (one, many) |c, d| {
+             try testing.expectEqualStrings(c.name, d.name);
+@@ -307,8 +307,8 @@ test "KV norm/store fuses DSpark ingest and multislot passes without touching ot
+     var on = off;
+     on.kv_norm_store = true;
+     for ([_]i64{ 1, 16, 24, 64 }) |n| {
+-        const plain = try emit.emitIngest(a, &cfg, &w, off, n, 0);
+-        const fused = try emit.emitIngest(a, &cfg, &w, on, n, 0);
++        const plain = try emit.emitIngest(a, &cfg, &w, off, n, 0, -1);
++        const fused = try emit.emitIngest(a, &cfg, &w, on, n, 0, -1);
+         try @import("kv_glue_emit_test.zig").compare(plain, fused, cfg.mtp_layers);
+     }
+     for ([_]i64{ 1, 2, 3, 4 }) |slots| {
+diff --git a/zig/src/families/deepseek_v41/slot_drafts_test.zig b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+index 2181ac5e..b5a29ce7 100644
+--- a/zig/src/families/deepseek_v41/slot_drafts_test.zig
++++ b/zig/src/families/deepseek_v41/slot_drafts_test.zig
+@@ -44,7 +44,7 @@ test "one slot: Layout.of(1) is the one-slot statics, and the default emission i
+     inline for (.{ "ids", "positions", "readRows", "writeRows", "len64", "tokens", "counts", "lo", "hi", "len32" }) |m|
+         try testing.expectEqual(@field(emit.Statics, m)(one), @field(emit.Statics, m)(lay));
+     try identical(try emit.emitPass(a, &f.cfg, &f.w, f.o, n), try emit.emitPassSlots(a, &f.cfg, &f.w, f.o, n, 1, 1));
+-    try identical(try emit.emitIngest(a, &f.cfg, &f.w, f.o, 7, 3), try emit.emitIngestAt(a, &f.cfg, &f.w, f.o, 7, 3, .{}));
++    try identical(try emit.emitIngest(a, &f.cfg, &f.w, f.o, 7, 3), try emit.emitIngestAt(a, &f.cfg, &f.w, f.o, 7, 3, .{}), -1);
+ }
+ 
+ test "several slots: the same launches in the one-slot pass's Triton specializations, rows x slots, rings stacked" {
+@@ -93,8 +93,8 @@ test "an ingest writes its slot's ring (a view at slot x ring rows) from the cho
+     defer f.arena.deinit();
+     const a = f.arena.allocator();
+     const ring = emit.ringRows(&f.cfg);
+-    const base = try emit.emitIngest(a, &f.cfg, &f.w, f.o, 6, 2);
+-    const cs = try emit.emitIngestAt(a, &f.cfg, &f.w, f.o, 6, 2, .{ .ring_slots = 4, .slot = 3, .taps_role = "s.rows.taps" });
++    const base = try emit.emitIngest(a, &f.cfg, &f.w, f.o, 6, 2, -1);
++    const cs = try emit.emitIngestAt(a, &f.cfg, &f.w, f.o, 6, 2, .{ .ring_slots = 4, .slot = 3, .taps_role = "s.rows.taps" }, -1);
+     try testing.expectEqual(base.len, cs.len);
+     var stores: usize = 0;
+     var taps: usize = 0;
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index cc6cb642..f66de161 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -131,6 +131,8 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GRAPH_FLOOR_GIB", .scope = .dsv41, .kind = .real, .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_GRAPH_COST_MIB", .scope = .dsv41, .kind = .real, .forms = "a finite MiB amount of at least 0" },
+     .{ .name = "TF_DSV41_EXPERT_TOPP", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number" },
++    .{ .name = "TF_DSV41_DRAFT_DUMP", .scope = .dsv41, .kind = .flag, .forms = "drafter-training tap dump (default off; requires TF_DSV41_DRAFT_DUMP_DIR)" },
++    .{ .name = "TF_DSV41_DRAFT_DUMP_DIR", .scope = .dsv41, .kind = .path, .forms = "shard root directory for the drafter-training dump" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
+     .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
