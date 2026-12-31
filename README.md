@@ -24,7 +24,9 @@ DFlash-2 "assistant" shipped with Muse Glimmer 1.5 / QEngine.
 
 ## Status
 
-**Trained + deployed (2026-12-31).** 1 epoch, 23,357 steps, 2.34M dump rows, 5 efforts.
+**V2 in progress (2026-12-31):** autoregressive prev-token conditioning + hard-negative selector + mixed corpus (generic + taskgate dumps) + held-out self-fed eval. Code audited: see `acceptance-diagnosis.md`. First run interrupted after audit (engine lacked prev-token path); fixed and restarted.
+
+**V1 — Trained + deployed (2026-12-31).** 1 epoch, 23,357 steps, 2.34M dump rows, 5 efforts.
 Real-checkpoint GPU/CPU parity: dense diff 1.0e-5, W4 diff 1.6e-6 (gate 1e-3).
 Deployed on TensorFold (`tensorfold-dsv41:dsv41-drafter`, image sha256 `eab1e09d…`):
 acceptance **74.4%** vs DSpark baseline 73.2%; throughput ×1 **64.2** (vs 54.0), ×4 114.8 (vs 114.1), ×8 136.5 (vs 146.2) tok/s.

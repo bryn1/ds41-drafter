@@ -86,6 +86,13 @@ def write_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], bytes
 
 
 def export(state_dict, config: dict, out: Path, w4: bool) -> dict:
+    # v2 compatibility: checkpoints predating prev_token_proj (e.g. pilot100)
+    # get a zero-init prev_token_proj.weight (hidden x hidden, from fc.weight).
+    if "prev_token_proj.weight" not in state_dict and "fc.weight" in state_dict:
+        h = state_dict["fc.weight"].shape[0]
+        state_dict = dict(state_dict)
+        state_dict["prev_token_proj.weight"] = torch.zeros(h, h)
+        print("NOTE: prev_token_proj.weight absent (pre-v2 checkpoint); inserted zero-init default")
     tensors: dict[str, tuple[str, list[int], bytes]] = {}
     quant: dict[str, dict] = {}
     for name, t in state_dict.items():

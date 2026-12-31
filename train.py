@@ -48,6 +48,8 @@ import os
 import sys
 import time
 
+import numpy as np
+import random
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,37 +57,88 @@ from drafter import DrafterConfig, DrafterModel, drafter_loss  # noqa: E402
 
 
 class Shard:
-    """One shard directory, mmap'd lazily via torch.from_file."""
+    """Real dump shard: hidden.bin [n,3,5120] BF16 + targets.u32 + index.jsonl (no MANIFEST/meta)."""
 
     def __init__(self, path: str, cfg: DrafterConfig):
         self.path = path
-        with open(os.path.join(path, "MANIFEST.json")) as fh:
-            self.manifest = json.load(fh)
-        if self.manifest.get("hidden_size", cfg.hidden_size) != cfg.hidden_size:
-            raise ValueError(f"{path}: MANIFEST hidden_size != config")
-        if self.manifest.get("n_taps", cfg.num_taps) != cfg.num_taps:
-            raise ValueError(f"{path}: MANIFEST n_taps != config")
-        n = self.manifest["n_positions"]
-        self.hidden = torch.from_file(os.path.join(path, "hidden.bin"), shared=True,
-                                      dtype=torch.bfloat16).view(n, cfg.num_taps, cfg.hidden_size)
-        self.targets = torch.from_file(os.path.join(path, "targets.u32"), shared=True,
-                                       dtype=torch.uint32).view(n).to(torch.long)
-        self.seq_ids = None
-        meta = os.path.join(path, "meta.jsonl")
-        if os.path.exists(meta):
-            with open(meta) as fh:
-                self.seq_ids = [json.loads(line)["seq_id"] for line in fh if line.strip()]
-            if len(self.seq_ids) != n:
-                raise ValueError(f"{path}: meta.jsonl rows != n_positions")
+        n = os.path.getsize(os.path.join(path, "targets.u32")) // 4
+        mm = np.memmap(os.path.join(path, "hidden.bin"), dtype="<u2", mode="r")
+        assert mm.size == n * cfg.num_taps * cfg.hidden_size, (path, mm.size, n)
+        self.hidden = torch.from_numpy(np.asarray(mm)).view(torch.bfloat16).view(n, cfg.num_taps, cfg.hidden_size)
+        self.targets = torch.from_numpy(np.memmap(os.path.join(path, "targets.u32"), dtype="<u4", mode="r")).to(torch.long)
+        self.runs = []  # list of row-index lists, consecutive positions within one request_id
+        with open(os.path.join(path, "index.jsonl")) as fh:
+            idx = [json.loads(line) for line in fh if line.strip()]
+        assert len(idx) == n, (path, len(idx), n)
+        by_req = {}
+        for r in idx:
+            if r.get("request_id") and isinstance(r.get("position"), int) and r["position"] >= 0:
+                by_req.setdefault(r["request_id"], []).append((r["position"], r["row"]))
+        for rows in by_req.values():
+            rows.sort()
+            prev_pos, first_row = rows[0]
+            run = [first_row]
+            for pos, row in rows[1:]:
+                if pos == run[-1] and False: pass
+                if pos == prev_pos + 1:
+                    run.append(row)
+                else:
+                    self.runs.append(run); run = [row]
+                prev_pos = pos
+            self.runs.append(run)
+        self.runs = [r for r in self.runs if len(r) >= cfg.block_size]
+        self.vocab_size = cfg.vocab_size
+        self.filtered_blocks = 0
 
     def blocks(self, stride: int, block_size: int):
-        """Yield (taps [n_taps, H], targets [block_size]) examples."""
-        n = self.hidden.shape[0]
-        for i in range(0, n - block_size + 1, stride):
-            if self.seq_ids is not None and len(set(self.seq_ids[i:i + block_size])) > 1:
-                continue
-            yield self.hidden[i], self.targets[i:i + block_size]
+        for run in self.runs:
+            for i in range(0, len(run) - block_size + 1, stride):
+                rows = run[i:i + block_size]
+                tg = self.targets[rows]
+                # Drop OOV blocks (e.g. 0xFFFFFFFF unknown from pre-fix pilot shards)
+                if bool(((tg < 0) | (tg >= self.vocab_size)).any()):
+                    self.filtered_blocks += 1
+                    continue
+                yield self.hidden[rows[0]], tg
 
+    def blocks_with_prefix(self, stride: int, block_size: int):
+        """Yield (taps, targets, prefix): prefix = previous row's target in
+        the same run, or mask_token_id at a run start (no predecessor)."""
+        for run in self.runs:
+            for i in range(0, len(run) - block_size + 1, stride):
+                rows = run[i:i + block_size]
+                tg = self.targets[rows]
+                if bool(((tg < 0) | (tg >= self.vocab_size)).any()):
+                    continue
+                # previous row in the run (contiguous positions), if any
+                if i > 0:
+                    pv = int(self.targets[run[i - 1]].item())
+                    prefix = pv if 0 <= pv < self.vocab_size else self.vocab_size - 1
+                else:
+                    prefix = self.vocab_size - 1  # mask_token_id is last id
+                yield self.hidden[rows[0]], tg, prefix
+
+def epoch_order(n: int, seed: int, epoch: int):
+    """Deterministic per-epoch shuffle of block indices."""
+    idx = list(range(n))
+    random.Random(seed * 1000003 + epoch).shuffle(idx)
+    return idx
+
+def val_self_fed(model, val_shards, cfg, device, n_rows: int = 20, top_k: int = 16):
+    """Self-fed draft_block walk on real val rows (no teacher forcing).
+    Returns {bucket: (correct, total)} by block position."""
+    buckets = {'pos0': [0,0], 'pos1-3': [0,0], 'pos4-7': [0,0], 'pos8-15': [0,0]}
+    def bucket(j): return 'pos0' if j==0 else 'pos1-3' if j<=3 else 'pos4-7' if j<=7 else 'pos8-15'
+    seen = 0
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
+        for sh in val_shards:
+            for taps, targets, prefix in sh.blocks_with_prefix(1, cfg.block_size):
+                draft = model.draft_block(prefix, taps.unsqueeze(0).to(device), top_k=top_k)
+                for j in range(cfg.block_size):
+                    b = buckets[bucket(j)]; b[1]+=1; b[0]+= int(draft[j].item()==int(targets[j].item()))
+                seen += 1
+                if seen >= n_rows: return buckets
+    return buckets
 
 def synthetic_batch(batch_size: int, cfg: DrafterConfig, gen: torch.Generator) -> tuple:
     tokens = torch.full((batch_size, cfg.block_size), cfg.mask_token_id, dtype=torch.long)
@@ -97,6 +150,7 @@ def synthetic_batch(batch_size: int, cfg: DrafterConfig, gen: torch.Generator) -
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", help="shard directory or parent containing shard-* dirs")
+    ap.add_argument("--extra-data", action="append", default=[], metavar="DIR", help="additional shard parent dir to concatenate (repeatable)")
     ap.add_argument("--synthetic", action="store_true", help="random data, tiny config, loop check only")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--steps", type=int, default=0, help="total steps (synthetic mode; else derived)")
@@ -107,8 +161,13 @@ def main() -> int:
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--out", default="runs/ds41-drafter.pt")
     ap.add_argument("--save-every", type=int, default=500)
+    ap.add_argument("--max-steps", type=int, default=0, help="stop after N optimizer steps (0=all)")
+    ap.add_argument("--log-every", type=int, default=50)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--val-frac", type=float, default=0.02)
+    ap.add_argument("--val-every", type=int, default=1000)
+    ap.add_argument("--val-rows", type=int, default=20)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -134,20 +193,36 @@ def main() -> int:
 
     if not args.data:
         ap.error("--data or --synthetic required")
-    cfg = DrafterConfig()
-    shards = []
-    if os.path.isfile(os.path.join(args.data, "hidden.bin")):
-        shards = [Shard(args.data, cfg)]
-    else:
-        for name in sorted(os.listdir(args.data)):
-            if name.startswith("shard-"):
-                shards.append(Shard(os.path.join(args.data, name), cfg))
+    cfg = DrafterConfig(num_taps=3)
+    def _load(root):
+        if os.path.isfile(os.path.join(root, "hidden.bin")):
+            return [Shard(root, cfg)]
+        return [Shard(os.path.join(root, n), cfg) for n in sorted(os.listdir(root)) if n.startswith("shard-")]
+    shards = _load(args.data)
+    for extra in args.extra_data:
+        shards.extend(_load(extra))
     if not shards:
-        raise SystemExit(f"no shards found under {args.data}")
+        raise SystemExit(f"no shards found under {args.data} + {args.extra_data}")
+    print(f"SHARDS total={len(shards)} data={args.data} extra_data={args.extra_data}", flush=True)
+    # Held-out split by shard, deterministic seeded: val shards never train.
+    _order = list(range(len(shards))); random.Random(args.seed).shuffle(_order)
+    _n_val = int(round(args.val_frac * len(shards))) if len(shards) > 1 and args.val_frac > 0 else 0
+    val_shards = [shards[i] for i in _order[:_n_val]]
+    train_shards = [shards[i] for i in _order[_n_val:]] or shards
+    print(f"SEED {args.seed} val_frac={args.val_frac} val_shards={[sh.path for sh in val_shards]} train_shards={len(train_shards)} val_every={args.val_every} val_rows={args.val_rows}", flush=True)
 
     model = DrafterModel(cfg).to(args.device)
+    _s = shards[0]; _row = _s.runs[0][0]
+    _prefix = int(_s.targets[_row].item())
+    if not (0 <= _prefix < cfg.vocab_size): _prefix = cfg.mask_token_id
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.device.startswith("cuda")):
+        _draft = model.draft_block(_prefix, _s.hidden[_row].unsqueeze(0).to(args.device), top_k=16)
+    assert tuple(_draft.shape) == (cfg.block_size,), _draft.shape
+    assert bool(((_draft >= 0) & (_draft < cfg.vocab_size)).all()), _draft.tolist()
+    print(f"SANITY_OK draft_block shape={tuple(_draft.shape)} device={_draft.device} prefix={_prefix} first_tokens={_draft[:4].tolist()}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95))
-    total_steps = args.epochs * sum(1 for s in shards for _ in s.blocks(args.stride, cfg.block_size)) // args.batch_size
+    total_steps = args.epochs * sum(1 for s in train_shards for _ in s.blocks(args.stride, cfg.block_size)) // args.batch_size
+    print('FILTERED_OOV_BLOCKS total=%d vocab_size=%d' % (sum(sh.filtered_blocks for sh in shards), cfg.vocab_size), flush=True)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(total_steps, 1),
                                                 pct_start=max(args.warmup / max(total_steps, 1), 0.01))
     use_bf16 = args.device.startswith("cuda")
@@ -156,8 +231,12 @@ def main() -> int:
     t0 = time.time()
     for epoch in range(args.epochs):
         model.train()
+        _epoch_blocks = [b for s in train_shards for b in s.blocks(args.stride, cfg.block_size)]
+        _order = epoch_order(len(_epoch_blocks), args.seed, epoch)
+        print(f"epoch {epoch} blocks={len(_epoch_blocks)} first_block_indices={_order[:5]}", flush=True)
         batch_taps, batch_targets = [], []
-        for taps, targets in (b for s in shards for b in s.blocks(args.stride, cfg.block_size)):
+        for _bi in _order:
+            taps, targets = _epoch_blocks[_bi]
             batch_taps.append(taps); batch_targets.append(targets)
             if len(batch_taps) == args.batch_size:
                 tokens = torch.full((args.batch_size, cfg.block_size), cfg.mask_token_id, dtype=torch.long)
@@ -170,14 +249,25 @@ def main() -> int:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step(); step += 1
-                if step % 50 == 0:
+                if step % args.log_every == 0:
                     print(f"epoch {epoch} step {step} loss={float(loss):.4f} "
                           f"ce={parts['ce']:.4f} selector={parts['selector']:.4f} "
                           f"{(time.time() - t0) / step:.3f}s/step", flush=True)
                 if step % args.save_every == 0:
                     torch.save({"config": vars(cfg), "state_dict": model.state_dict()}, args.out)
+                if val_shards and args.val_every and step % args.val_every == 0:
+                    model.eval(); _vb = val_self_fed(model, val_shards, cfg, args.device, args.val_rows, top_k=16)
+                    print("VAL_SELF_FED step=%d %s" % (step, " ".join(f"{k}={c}/{t} acc={c/max(t,1):.4f}" for k,(c,t) in _vb.items())), flush=True)
+                    model.train()
                 batch_taps, batch_targets = [], []
+                if args.max_steps and step >= args.max_steps:
+                    break
+        if args.max_steps and step >= args.max_steps:
+            break
     torch.save({"config": vars(cfg), "state_dict": model.state_dict()}, args.out)
+    if val_shards and step and step % args.val_every:
+        model.eval(); _vb = val_self_fed(model, val_shards, cfg, args.device, args.val_rows, top_k=16)
+        print("VAL_SELF_FED final step=%d %s" % (step, " ".join(f"{k}={c}/{t} acc={c/max(t,1):.4f}" for k,(c,t) in _vb.items())), flush=True)
     print(f"DONE steps={step} -> {args.out}")
     return 0
 

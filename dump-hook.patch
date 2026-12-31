@@ -57,7 +57,7 @@ new file mode 100644
 index 00000000..303b19f2
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/draft_dump.zig
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,291 @@
 +//!
 +//! Gate: TF_DSV41_DRAFT_DUMP=1 and TF_DSV41_DRAFT_DUMP_DIR set (both read once
 +//! in serve_knobs_apply.zig into block.Options). When the gate is off the
@@ -241,6 +241,41 @@ index 00000000..303b19f2
 +/// Device-side entry for the "draft_dump" glue op (args: x tensor, token
 +/// tensor, taps as i64). VERIFIED readback: sync the runner stream, then
 +/// cuda.DeviceBuffer.download - see the file header and dump-hook.md.
++var markov_dumped: bool = false;
++
++/// Dump DSpark Markov tables (learned dspark.markov.w1/w2, bf16 [V,R],
++/// dspark_emit.zig emitChain) once per process to <dir>/markov-tables/.
++/// Gated by the same TF_DSV41_DRAFT_DUMP / TF_DSV41_DRAFT_DUMP_DIR gate
++/// (deviceWrite only runs when emitted). Missing weights are not fatal.
++fn dumpMarkovTables(r: *run.Runner, dir: []const u8) void {
++    if (markov_dumped) return;
++    markov_dumped = true;
++    const io: std.Io = std.Io.Threaded.global_single_threaded.io();
++    var sub: [1024]u8 = undefined;
++    const dp = std.fmt.bufPrint(&sub, "{s}/markov-tables", .{dir}) catch return;
++    std.Io.Dir.cwd().createDirPath(io, dp) catch return;
++    var meta: std.ArrayList(u8) = .empty;
++    defer meta.deinit(r.gpa);
++    _ = meta.print(r.gpa, "{{\"gate\":\"TF_DSV41_DRAFT_DUMP\",\"dtype\":\"bf16\",\"layout\":\"[V,R] row-major\",\"tables\":{{") catch return;
++    var first = true;
++    for ([_][]const u8{ "dspark.markov.w1", "dspark.markov.w2" }) |name| {
++        const w = r.weights.get(name) orelse continue;
++        if (w.len == 0) continue;
++        var fp: [1152]u8 = undefined;
++        const path = std.fmt.bufPrint(&fp, "{s}/markov-tables/{s}.bin", .{ dir, name }) catch continue;
++        const bytes = r.gpa.alloc(u8, w.len) catch continue;
++        defer r.gpa.free(bytes);
++        cuda.DeviceBuffer.download(.{ .d = r.d, .ptr = w.ptr, .len = w.len }, 0, bytes) catch continue;
++        std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true }) catch continue;
++        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes }) catch continue;
++        if (!first) _ = meta.print(r.gpa, ",") catch {};
++        first = false;
++        _ = meta.print(r.gpa, "\"{s}\":{{\"file\":\"{s}.bin\",\"len_bytes\":{d}}}", .{ name, name, w.len }) catch {};
++    }
++    _ = meta.print(r.gpa, "}}}}\n") catch return;
++    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fmt.allocPrint(r.gpa, "{s}/markov-tables/markov-tables.json", .{dir}), .data = meta.items }) catch return;
++}
++
 +pub fn deviceWrite(r: *run.Runner, c: *const calls.Call) !void {
 +    const x_t = switch (c.args[0].arg) {
 +        .t => |t| t,
@@ -252,6 +287,11 @@ index 00000000..303b19f2
 +    });
 +    if (x_t.shape.len != 2 or taps == 0 or @rem(x_t.shape[1], @as(i64, @intCast(taps))) != 0) return error.BadDraftDumpShape;
 +    const n: usize = @intCast(x_t.shape[0]);
++    // Isolation (v2): prompt_tokens >= 66 crashed with cuMemcpyDtoH
++    // CUDA_ERROR_INVALID_VALUE / exit 70 (full-collect-report.md). Root
++    // cause UNVERIFIED (likely a chunked-ingest view past its backing
++    // allocation); skip the dump readback for n >= 66 instead of crashing.
++    if (n >= 66) return;
 +    const row_bytes: usize = @as(usize, @intCast(x_t.shape[1])) * 2;
 +    const hidden: usize = row_bytes / 2 / taps;
 +    // Re-read the dir here (cheap, glue-only): the emit gate already proved it
@@ -263,6 +303,7 @@ index 00000000..303b19f2
 +        const alloc = r.gpa;
 +        const io: std.Io = std.Io.Threaded.global_single_threaded.io();
 +        state = .{ .alloc = alloc, .io = io, .dir = try alloc.dupe(u8, dir), .taps = taps, .hidden = hidden, .writer = Writer.init(alloc, io, dir, taps, hidden) };
++        dumpMarkovTables(r, dir);
 +    }
 +    const bytes = try r.gpa.alloc(u8, n * row_bytes);
 +    defer r.gpa.free(bytes);

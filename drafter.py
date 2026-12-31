@@ -203,13 +203,18 @@ class CandidateSelector(nn.Module):
         """
         h = self.gate(hidden)                                    # [B, T, R]
         a = self.predecessor_codebook(prev_ids)                  # [..., P, R]
-        b = self.successor_codebook(next_ids)                    # [..., P, R]
+        b = self.successor_codebook(next_ids)                    # [..., P, R] or [..., P, K, R]
         # hidden must be broadcast to the pair axis: h is [B, T, R]; pairs are
         # taken at positions 0..T-2 (each pair starts at its predecessor pos).
         h_pairs = h[..., :-1, :] if h.shape[-2] == prev_ids.shape[-1] + 1 else h
-        dot = (a * h_pairs).mul(b).sum(-1)                       # [B, T-1, P]
+        if b.ndim == a.ndim + 1:  # [B, T-1, K, R]: expand predecessor/hidden over K
+            a = a.unsqueeze(-2); h_pairs = h_pairs.unsqueeze(-2)
+        dot = (a * h_pairs).mul(b).sum(-1)                       # [B, T-1, P] or [B, T-1, K]
         # U_t(b): logit of successor b at the successor position (t+1).
-        u = logits[..., 1:, :].gather(-1, next_ids.unsqueeze(-1)).squeeze(-1)
+        base = logits[..., 1:, :]
+        if next_ids.ndim == prev_ids.ndim + 1:  # [B, T-1, K]: expand over K
+            base = base.unsqueeze(-2).expand(*base.shape[:-1], next_ids.shape[-1], base.shape[-1])
+        u = base.gather(-1, next_ids.unsqueeze(-1)).squeeze(-1)
         return u + dot
 
     def select_topk(self, logits: torch.Tensor, k: int) -> torch.Tensor:
@@ -225,20 +230,37 @@ class DrafterModel(nn.Module):
         self.embed_tokens = nn.Embedding(c.vocab_size, c.hidden_size)
         # fc feature projection: flattened taps -> hidden, broadcast over block.
         self.fc = nn.Linear(c.num_taps * c.hidden_size, c.hidden_size)
+        # v2 autoregressive conditioning: prev-token embedding -> hidden.
+        # Zero-init so a v2 model starts exactly as the v1 model did.
+        self.prev_token_proj = nn.Linear(c.hidden_size, c.hidden_size, bias=False)
+        nn.init.zeros_(self.prev_token_proj.weight)
         self.layers = nn.ModuleList(DrafterLayer(c) for _ in range(c.num_hidden_layers))
         self.norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
         self.hidden_norm = RMSNorm(c.hidden_size, c.rms_norm_eps)
         self.lm_head = nn.Linear(c.hidden_size, c.vocab_size, bias=False)
         self.selector = CandidateSelector(c)
 
-    def forward(self, tokens: torch.Tensor, taps: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """tokens: [B, block_size] Long; taps: [B, num_taps, hidden] -> (logits [B,T,V], hidden [B,T,H])."""
+    def forward(self, tokens: torch.Tensor, taps: torch.Tensor,
+                prev_ids: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """tokens: [B, block_size] Long; taps: [B, num_taps, hidden];
+        prev_ids: [B, block_size] Long, token fed as predecessor for each
+        position (j>0: previous token; j=0: prefix token, or mask when no
+        prefix). -> (logits [B,T,V], hidden [B,T,H]).
+        prev_ids=None: no prev-token conditioning (v1 behaviour)."""
         c = self.cfg
         assert tokens.shape[1] == c.block_size, f"expected block_size {c.block_size}, got {tokens.shape[1]}"
         assert taps.shape[1] == c.num_taps, f"expected {c.num_taps} taps, got {taps.shape[1]}"
         x = self.embed_tokens(tokens)                       # [B, T, H]
         cond = self.fc(taps.reshape(taps.shape[0], -1))     # [B, H]
         x = x + cond[:, None, :]
+        if prev_ids is not None:
+            assert prev_ids.shape == tokens.shape, f"prev_ids {prev_ids.shape} != tokens {tokens.shape}"
+            prev_feat = self.prev_token_proj(self.embed_tokens(prev_ids.to(tokens.device)))
+            # F-4: position 0 IS conditioned when a real prefix token is
+            # supplied; zero it only when it is the mask (no prefix, as in
+            # drafter_loss teacher forcing). Never zero a non-mask prefix.
+            prev_feat[prev_ids[:, 0] == c.mask_token_id, 0] = 0
+            x = x + prev_feat
         for layer in self.layers:
             x = layer(x)
         hidden = self.hidden_norm(x)
@@ -248,54 +270,89 @@ class DrafterModel(nn.Module):
     @torch.no_grad()
     def draft_block(self, prefix_token: int, taps: torch.Tensor,
                     top_k: int | None = None) -> torch.Tensor:
-        """Greedy sequential walk over the selector (all pair scores parallel).
-
-        Returns the drafted block [block_size] of token ids. Position 0 is
-        conditioned on prefix_token as its predecessor for the first pair.
-        """
+        """Self-feeding sequential walk: position j>0 is fed the model's own
+        previous chosen token via prev_ids. One forward per position, so the
+        prev-token conditioning is exact (no stale logits). Device-aware.
+        Returns the drafted block [block_size] of token ids."""
         top_k = top_k or self.cfg.selector_top_k
-        tokens = torch.full((1, self.cfg.block_size), self.cfg.mask_token_id, dtype=torch.long)
-        logits, hidden = self(tokens, taps)
-        candidates = self.selector.select_topk(logits, top_k)  # [1, T, k]
-        chosen = torch.empty(self.cfg.block_size, dtype=torch.long)
-        prev_id = torch.tensor([prefix_token])
+        device = taps.device
+        tokens = torch.full((1, self.cfg.block_size), self.cfg.mask_token_id, dtype=torch.long, device=device)
+        prev_ids = torch.full_like(tokens, self.cfg.mask_token_id)
+        prev_ids[0, 0] = prefix_token  # F-4: wire prefix into position 0
+        chosen = torch.empty(self.cfg.block_size, dtype=torch.long, device=device)
+        prev_id = torch.tensor([prefix_token], dtype=torch.long, device=device)
         for t in range(self.cfg.block_size):
-            # Score all k candidates as successors of prev_id at position t.
-            h_t = hidden[:, t:t + 1]  # [1, 1, H] -> pair context
-            scores = self.selector.pair_scores(
-                torch.cat([h_t, h_t], dim=1), logits, prev_id.view(1, 1), candidates[:, t]
-            )[0, 0]
-            nxt = int(candidates[0, t, int(torch.argmax(scores))])
+            if t > 0:
+                prev_ids[0, t] = chosen[t - 1]
+            logits, hidden = self(tokens, taps, prev_ids)
+            candidates = self.selector.select_topk(logits[:, t:t + 1], top_k)[0, 0]  # [k]
+            if t == 0:
+                # No predecessor position exists in the block for the
+                # external prefix token, so there is no adjacent pair to
+                # score. Fall back to the raw logit ranking (top-1) rather
+                # than inventing a pair score.
+                nxt = int(candidates[0])
+            else:
+                # Score candidates as successors of prev_id at position t:
+                # the only adjacent pair is (t-1 -> t). Pass exactly that
+                # two-position window, so pair_scores' base (logits[..., 1:])
+                # is logits[:, t] -- the successor position -- and its
+                # h[:-1] gate is hidden[:, t-1], the predecessor position.
+                # Passing the full block instead made base [1, T-1, V]
+                # (15 pairs) while the candidate axis had top_k entries,
+                # crashing whenever top_k > T - 1 (e.g. the default 16).
+                scores = self.selector.pair_scores(
+                    hidden[:, t - 1:t + 1], logits[:, t - 1:t + 1],
+                    prev_id.view(1, 1), candidates.view(1, 1, top_k),
+                )[0, 0]  # [k]
+                nxt = int(candidates[int(torch.argmax(scores))])
             chosen[t] = nxt
-            prev_id = torch.tensor([nxt])
+            prev_id = torch.tensor([nxt], dtype=torch.long, device=device)
         return chosen
 
 
 def selector_ranking_loss(model: DrafterModel, hidden: torch.Tensor,
                           logits: torch.Tensor, targets: torch.Tensor,
-                          generator: torch.Generator | None = None) -> torch.Tensor:
-    """Pairwise ranking loss on adjacent gold pairs vs. one sampled negative.
+                          generator: torch.Generator | None = None,
+                          hard_k: int = 16) -> torch.Tensor:
+    """Hard-negative pairwise ranking loss.
 
     For each t: gold pair (targets[t], targets[t+1]) should out-score the
-    pair (targets[t], negative) where negative is a uniform random vocab id
-    (not the gold successor). Loss = -log_sigmoid(gold - neg), averaged.
+    same predecessor paired with each top-`hard_k` model candidate at t+1
+    (excluding gold). Loss = mean softplus(-(gold - neg)) over all hard
+    negatives. `generator` is retained for API compatibility; negatives are
+    deterministic (model's own top-k), not sampled.
     """
     if targets.shape[1] < 2:
         return torch.zeros((), device=targets.device)
     prev, gold_next = targets[:, :-1], targets[:, 1:]
-    neg = torch.randint(0, model.cfg.vocab_size, gold_next.shape,
-                        device=targets.device, generator=generator)
-    neg = torch.where(neg == gold_next, (neg + 1) % model.cfg.vocab_size, neg)
-    # pair_scores expects hidden positions aligned to prev ids, one fewer than nexts.
-    gold = model.selector.pair_scores(hidden, logits, prev, gold_next)
-    bad = model.selector.pair_scores(hidden, logits, prev, neg)
-    return F.softplus(-(gold - bad)).mean()
+    k = min(hard_k, logits.shape[-1])
+    cand = logits[:, 1:].topk(k, dim=-1).indices  # [B, T-1, k]
+    neg_stack = cand
+    mask_stack = cand != gold_next.unsqueeze(-1)       # [B, T-1, k]
+    idx = torch.arange(k, device=targets.device)
+    # Sort non-gold first (stable, by original column order).
+    key = torch.where(mask_stack, idx, torch.tensor(k, device=targets.device)).to(torch.long)
+    order = key.argsort(dim=-1, stable=True)
+    neg_sorted = torch.gather(neg_stack, -1, order)    # [B, T-1, k]
+    keep_n = torch.clamp(mask_stack.sum(-1), max=k - 1)  # [B, T-1]
+    use = torch.arange(k, device=targets.device).unsqueeze(0).unsqueeze(0) < keep_n.unsqueeze(-1)
+    neg_use = neg_sorted[..., :k - 1] if k > 1 else neg_sorted[..., :1]
+    use = use[..., :k - 1] if k > 1 else use[..., :1]
+    gold = model.selector.pair_scores(hidden, logits, prev, gold_next).unsqueeze(-1)  # [B, T-1, 1]
+    bad = model.selector.pair_scores(hidden, logits, prev, neg_use)                     # [B, T-1, k-1]
+    terms = F.softplus(-(gold - bad))
+    return (terms * use).sum() / use.sum().clamp(min=1)
 
 
 def drafter_loss(model: DrafterModel, tokens: torch.Tensor, taps: torch.Tensor,
                  targets: torch.Tensor, selector_weight: float = 1.0,
                  generator: torch.Generator | None = None) -> tuple[torch.Tensor, dict[str, float]]:
-    logits, hidden = model(tokens, taps)
+    # Teacher forcing: position j>0 sees gold targets[j-1]; position 0 sees mask.
+    prev_ids = torch.full_like(targets, model.cfg.mask_token_id)
+    if targets.shape[1] > 1:
+        prev_ids[:, 1:] = targets[:, :-1]
+    logits, hidden = model(tokens, taps, prev_ids)
     ce = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1))
     sel = selector_ranking_loss(model, hidden, logits, targets, generator=generator)
     total = ce + selector_weight * sel
