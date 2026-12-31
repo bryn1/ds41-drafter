@@ -24,7 +24,8 @@ DFlash-2 "assistant" shipped with Muse Glimmer 1.5 / QEngine.
 
 ## Status
 
-Training in progress (1 epoch, ~2.34M dump rows, 5 efforts: low/medium/high/xhigh/max).
-Engine integration: CUDA forward + W4 + call-plan dispatch implemented and parity-verified
-on synthetic checkpoints (GPU/CPU q diff < 1e-3). Real-checkpoint parity and acceptance
-eval pending the trained checkpoint.
+**Trained + deployed (2026-12-31).** 1 epoch, 23,357 steps, 2.34M dump rows, 5 efforts.
+Real-checkpoint GPU/CPU parity: dense diff 1.0e-5, W4 diff 1.6e-6 (gate 1e-3).
+Deployed on TensorFold (`tensorfold-dsv41:dsv41-drafter`, image sha256 `eab1e09d…`):
+acceptance **74.4%** vs DSpark baseline 73.2%; throughput ×1 **64.2** (vs 54.0), ×4 114.8 (vs 114.1), ×8 136.5 (vs 146.2) tok/s.
+T=0 quality test: byte-identical output with vs without the learned drafter — lossless VERIFIED.
