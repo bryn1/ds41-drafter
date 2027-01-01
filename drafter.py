@@ -256,10 +256,10 @@ class DrafterModel(nn.Module):
         if prev_ids is not None:
             assert prev_ids.shape == tokens.shape, f"prev_ids {prev_ids.shape} != tokens {tokens.shape}"
             prev_feat = self.prev_token_proj(self.embed_tokens(prev_ids.to(tokens.device)))
-            # F-4: position 0 IS conditioned when a real prefix token is
-            # supplied; zero it only when it is the mask (no prefix, as in
-            # drafter_loss teacher forcing). Never zero a non-mask prefix.
-            prev_feat[prev_ids[:, 0] == c.mask_token_id, 0] = 0
+            # Zero prev_feat for ANY mask predecessor (all positions), not
+            # only position 0: future positions in draft_block still hold
+            # mask_token_id. Non-mask prefixes are never zeroed.
+            prev_feat[prev_ids == c.mask_token_id] = 0
             x = x + prev_feat
         for layer in self.layers:
             x = layer(x)
@@ -287,11 +287,15 @@ class DrafterModel(nn.Module):
             logits, hidden = self(tokens, taps, prev_ids)
             candidates = self.selector.select_topk(logits[:, t:t + 1], top_k)[0, 0]  # [k]
             if t == 0:
-                # No predecessor position exists in the block for the
-                # external prefix token, so there is no adjacent pair to
-                # score. Fall back to the raw logit ranking (top-1) rather
-                # than inventing a pair score.
-                nxt = int(candidates[0])
+                # Pair-score at t==0 using the prefix token as predecessor
+                # (mask_token_id when no prefix). Gate on hidden[:, 0]
+                # (current iteration); score = logit + <A(prev)*H, B(cand)>.
+                # Aligned with Zig selectNext (2026-12-31).
+                gate = self.selector.gate(hidden[:, 0:1])[0, 0]
+                a = self.selector.predecessor_codebook(prev_id.view(1, 1))[0, 0]
+                b = self.selector.successor_codebook(candidates.view(1, 1, top_k))[0, 0]
+                scores = logits[0, 0, candidates] + (a * gate).unsqueeze(-1).mul(b).sum(-1)
+                nxt = int(candidates[int(torch.argmax(scores))])
             else:
                 # Score candidates as successors of prev_id at position t:
                 # the only adjacent pair is (t-1 -> t). Pass exactly that
