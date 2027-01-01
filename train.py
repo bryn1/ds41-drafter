@@ -124,21 +124,48 @@ def epoch_order(n: int, seed: int, epoch: int):
     random.Random(seed * 1000003 + epoch).shuffle(idx)
     return idx
 
-def val_self_fed(model, val_shards, cfg, device, n_rows: int = 20, top_k: int = 16):
-    """Self-fed draft_block walk on real val rows (no teacher forcing).
-    Returns {bucket: (correct, total)} by block position."""
+def _val_walk(model, val_shards, cfg, device, n_rows: int, top_k: int, gold_prev: bool):
+    """Batched sequential walk mirroring draft_block. gold_prev=False:
+    predecessors are the model's own selector picks (self-fed).
+    gold_prev=True: predecessors are gold targets[j-1] (prefix at j=0),
+    selection still via the selector/pair-score path. Returns
+    {bucket: (correct, total)} by block position."""
+    from drafter import _selector_pick  # local import: avoid cycle at module load
+    rows = []
+    for sh in val_shards:
+        for taps, targets, prefix in sh.blocks_with_prefix(1, cfg.block_size):
+            rows.append((taps, targets, prefix))
+            if len(rows) >= n_rows:
+                break
+        if len(rows) >= n_rows:
+            break
     buckets = {'pos0': [0,0], 'pos1-3': [0,0], 'pos4-7': [0,0], 'pos8-15': [0,0]}
     def bucket(j): return 'pos0' if j==0 else 'pos1-3' if j<=3 else 'pos4-7' if j<=7 else 'pos8-15'
-    seen = 0
+    if not rows:
+        return {k: (0, 0) for k in buckets}
+    taps_b = torch.stack([r[0] for r in rows]).to(device)
+    tgts = torch.stack([r[1] for r in rows]).to(device)
+    B = taps_b.shape[0]
+    tokens = torch.full((B, cfg.block_size), cfg.mask_token_id, dtype=torch.long, device=device)
+    prev_ids = torch.full_like(tokens, cfg.mask_token_id)
+    prev_ids[:, 0] = torch.tensor([r[2] for r in rows], dtype=torch.long, device=device)
+    draft = torch.empty_like(tokens)
     with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16, enabled=str(device).startswith("cuda")):
-        for sh in val_shards:
-            for taps, targets, prefix in sh.blocks_with_prefix(1, cfg.block_size):
-                draft = model.draft_block(prefix, taps.unsqueeze(0).to(device), top_k=top_k)
-                for j in range(cfg.block_size):
-                    b = buckets[bucket(j)]; b[1]+=1; b[0]+= int(draft[j].item()==int(targets[j].item()))
-                seen += 1
-                if seen >= n_rows: return buckets
-    return buckets
+        for t in range(cfg.block_size):
+            if t > 0:
+                prev_ids[:, t] = tgts[:, t - 1] if gold_prev else draft[:, t - 1]
+            logits, hidden = model(tokens, taps_b, prev_ids)
+            cand = model.selector.select_topk(logits[:, t:t + 1], top_k)[:, 0, :]
+            draft[:, t] = _selector_pick(model, hidden, logits, prev_ids, cand, t, top_k)[:, 0]
+    for j in range(cfg.block_size):
+        b = buckets[bucket(j)]; b[1] += B; b[0] += int((draft[:, j] == tgts[:, j]).sum().item())
+    return {k: tuple(v) for k, v in buckets.items()}
+
+def val_self_fed(model, val_shards, cfg, device, n_rows: int = 200, top_k: int = 16):
+    return _val_walk(model, val_shards, cfg, device, n_rows, top_k, gold_prev=False)
+
+def val_gold_prev(model, val_shards, cfg, device, n_rows: int = 200, top_k: int = 16):
+    return _val_walk(model, val_shards, cfg, device, n_rows, top_k, gold_prev=True)
 
 def synthetic_batch(batch_size: int, cfg: DrafterConfig, gen: torch.Generator) -> tuple:
     tokens = torch.full((batch_size, cfg.block_size), cfg.mask_token_id, dtype=torch.long)
@@ -158,6 +185,9 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--warmup", type=int, default=100)
     ap.add_argument("--selector-weight", type=float, default=1.0)
+    ap.add_argument("--gold-mix", type=float, default=None, help="legacy fixed gold_mix; superseded by --gold-mix-start/--gold-mix-end annealing")
+    ap.add_argument("--gold-mix-start", type=float, default=0.5)
+    ap.add_argument("--gold-mix-end", type=float, default=0.2)
     ap.add_argument("--stride", type=int, default=1)
     ap.add_argument("--out", default="runs/ds41-drafter.pt")
     ap.add_argument("--save-every", type=int, default=500)
@@ -167,7 +197,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--val-frac", type=float, default=0.02)
     ap.add_argument("--val-every", type=int, default=1000)
-    ap.add_argument("--val-rows", type=int, default=20)
+    ap.add_argument("--val-rows", type=int, default=200)
     args = ap.parse_args()
 
     torch.manual_seed(args.seed)
@@ -181,8 +211,9 @@ def main() -> int:
         gen = torch.Generator().manual_seed(args.seed)
         for step in range(1, steps + 1):
             tokens, taps, targets = synthetic_batch(args.batch_size, cfg, gen)
+            _gm = args.gold_mix if args.gold_mix is not None else args.gold_mix_start + (args.gold_mix_end - args.gold_mix_start) * ((step - 1) / max(steps - 1, 1))
             loss, parts = drafter_loss(model, tokens.to(args.device), taps.to(args.device),
-                                      targets.to(args.device), args.selector_weight, gen)
+                                      targets.to(args.device), args.selector_weight, gen, gold_mix=_gm)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             # No optimizer step needed to prove the loop; do a real one anyway.
@@ -221,7 +252,7 @@ def main() -> int:
     assert bool(((_draft >= 0) & (_draft < cfg.vocab_size)).all()), _draft.tolist()
     print(f"SANITY_OK draft_block shape={tuple(_draft.shape)} device={_draft.device} prefix={_prefix} first_tokens={_draft[:4].tolist()}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.1, betas=(0.9, 0.95))
-    total_steps = args.epochs * sum(1 for s in train_shards for _ in s.blocks(args.stride, cfg.block_size)) // args.batch_size
+    total_steps = args.epochs * sum(1 for s in train_shards for _ in s.blocks_with_prefix(args.stride, cfg.block_size)) // args.batch_size
     print('FILTERED_OOV_BLOCKS total=%d vocab_size=%d' % (sum(sh.filtered_blocks for sh in shards), cfg.vocab_size), flush=True)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(total_steps, 1),
                                                 pct_start=max(args.warmup / max(total_steps, 1), 0.01))
@@ -231,20 +262,25 @@ def main() -> int:
     t0 = time.time()
     for epoch in range(args.epochs):
         model.train()
-        _epoch_blocks = [b for s in train_shards for b in s.blocks(args.stride, cfg.block_size)]
+        # POS-0 FIX: train on blocks_with_prefix (real preceding target
+        # token at pos 0, mask only when absent) -- same as val/inference.
+        _epoch_blocks = [b for s in train_shards for b in s.blocks_with_prefix(args.stride, cfg.block_size)]
         _order = epoch_order(len(_epoch_blocks), args.seed, epoch)
-        print(f"epoch {epoch} blocks={len(_epoch_blocks)} first_block_indices={_order[:5]}", flush=True)
-        batch_taps, batch_targets = [], []
+        print(f"epoch {epoch} blocks={len(_epoch_blocks)} first_block_indices={_order[:5]} gold_mix_start={args.gold_mix_start} gold_mix_end={args.gold_mix_end}", flush=True)
+        batch_taps, batch_targets, batch_prefixes = [], [], []
         for _bi in _order:
-            taps, targets = _epoch_blocks[_bi]
-            batch_taps.append(taps); batch_targets.append(targets)
+            taps, targets, prefix = _epoch_blocks[_bi]
+            batch_taps.append(taps); batch_targets.append(targets); batch_prefixes.append(prefix)
             if len(batch_taps) == args.batch_size:
                 tokens = torch.full((args.batch_size, cfg.block_size), cfg.mask_token_id, dtype=torch.long)
+                _gm = args.gold_mix if args.gold_mix is not None else args.gold_mix_start + (args.gold_mix_end - args.gold_mix_start) * min(step / max(total_steps, 1), 1.0)
                 with torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     loss, parts = drafter_loss(model, tokens.to(args.device),
                                               torch.stack(batch_taps).to(args.device),
                                               torch.stack(batch_targets).to(args.device),
-                                              args.selector_weight)
+                                              args.selector_weight,
+                                              prefixes=torch.tensor(batch_prefixes, dtype=torch.long, device=args.device),
+                                              gold_mix=_gm)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -258,16 +294,20 @@ def main() -> int:
                 if val_shards and args.val_every and step % args.val_every == 0:
                     model.eval(); _vb = val_self_fed(model, val_shards, cfg, args.device, args.val_rows, top_k=16)
                     print("VAL_SELF_FED step=%d %s" % (step, " ".join(f"{k}={c}/{t} acc={c/max(t,1):.4f}" for k,(c,t) in _vb.items())), flush=True)
+                    _vg = val_gold_prev(model, val_shards, cfg, args.device, args.val_rows, top_k=16)
+                    print("VAL_GOLD_PREV step=%d %s" % (step, " ".join(f"{k}={c}/{t} acc={c/max(t,1):.4f}" for k,(c,t) in _vg.items())), flush=True)
                     model.train()
-                batch_taps, batch_targets = [], []
+                batch_taps, batch_targets, batch_prefixes = [], [], []
                 if args.max_steps and step >= args.max_steps:
                     break
         if args.max_steps and step >= args.max_steps:
             break
     torch.save({"config": vars(cfg), "state_dict": model.state_dict()}, args.out)
-    if val_shards and step and step % args.val_every:
+    if val_shards and step:
         model.eval(); _vb = val_self_fed(model, val_shards, cfg, args.device, args.val_rows, top_k=16)
         print("VAL_SELF_FED final step=%d %s" % (step, " ".join(f"{k}={c}/{t} acc={c/max(t,1):.4f}" for k,(c,t) in _vb.items())), flush=True)
+        _vg = val_gold_prev(model, val_shards, cfg, args.device, args.val_rows, top_k=16)
+        print("VAL_GOLD_PREV final step=%d %s" % (step, " ".join(f"{k}={c}/{t} acc={c/max(t,1):.4f}" for k,(c,t) in _vg.items())), flush=True)
     print(f"DONE steps={step} -> {args.out}")
     return 0
 
