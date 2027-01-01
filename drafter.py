@@ -368,7 +368,11 @@ def selector_ranking_loss(model: DrafterModel, hidden: torch.Tensor,
     # prev_ids (when given) are the ACTUAL predecessors fed to the forward
     # that produced hidden/logits -- e.g. the self-fed walk's picks, not
     # gold. Gold is only used for gold_next (the positive).
-    prev = prev_ids[:, :-1] if prev_ids is not None else targets[:, :-1]
+    # prev_ids[j] is the token fed INTO position j, so for pair i -> i+1 the
+    # predecessor is prev_ids[:, i+1] (i.e. prev_ids[:, 1:]); [:, :-1] would be
+    # the token fed into position i. Fallback targets[:, :-1] is correct
+    # for teacher-forced gold (prev_ids is None).
+    prev = prev_ids[:, 1:] if prev_ids is not None else targets[:, :-1]
     gold_next = targets[:, 1:]
     k = min(hard_k, logits.shape[-1])
     cand = logits[:, 1:].topk(k, dim=-1).indices  # [B, T-1, k]
